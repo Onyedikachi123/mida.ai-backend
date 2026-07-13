@@ -1,0 +1,112 @@
+name: mida-backend
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: mida
+      POSTGRES_PASSWORD: mida
+      POSTGRES_DB: mida
+    ports:
+      # Host port 55432 (not 5432) to avoid clashing with a locally installed
+      # Postgres; containers still reach this over the compose network at
+      # postgres:5432 regardless of the host mapping.
+      - "55432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mida -d mida"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      # Host port 56379 (not 6379) to avoid clashing with a locally installed Redis.
+      - "56379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: mida
+      RABBITMQ_DEFAULT_PASS: mida
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: mida-access-key
+      MINIO_ROOT_PASSWORD: mida-secret-key
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    env_file: .env
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - .:/srv/app
+
+  worker:
+    build: .
+    command: celery -A app.workers.celery_worker worker -l info --concurrency=2
+    env_file: .env
+    # Override the image's default HEALTHCHECK (curls port 8000 for the API
+    # process) — the worker runs Celery, not uvicorn, so that port is never
+    # listening here. `celery inspect ping` is the correct liveness probe.
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_worker inspect ping -d celery@$$HOSTNAME --timeout 5"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - .:/srv/app
+
+volumes:
+  postgres_data:
+    name: mida_backend_postgres_data
+  minio_data:
+    name: mida_backend_minio_data
